@@ -1,0 +1,365 @@
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.9
+    container_name: etcd
+    environment:
+      ETCD_NAME: etcd-node
+      ETCD_DATA_DIR: /etcd-data
+      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd:2379
+      ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd:2380
+      ETCD_INITIAL_CLUSTER: etcd-node=http://etcd:2380
+      ETCD_INITIAL_CLUSTER_STATE: new
+      ETCD_INITIAL_CLUSTER_TOKEN: etcd-cluster
+      ETCD_AUTO_COMPACTION_RETENTION: "1"
+      ETCD_ENABLE_V2: "true"
+    volumes:
+      - etcd_data:/etcd-data
+    command: etcd
+    healthcheck:
+      test: [ "CMD", "etcdctl", "--endpoints=http://localhost:2379", "endpoint", "health" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  postgres1:
+    build:
+      context: ./patroni
+      dockerfile: Dockerfile
+    container_name: postgres1
+    hostname: postgres1
+    ports:
+      - "5432:5432"
+      - "8008:8008"
+    environment:
+      PATRONI_NAME: postgres1
+      PATRONI_SCOPE: postgres-cluster
+      PATRONI_ETCD3_HOSTS: "etcd:2379"
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: postgres1:5432
+      PATRONI_POSTGRESQL_DATA_DIR: /home/postgres/pgdata
+      PATRONI_REPLICATION_USERNAME: replicator
+      PATRONI_REPLICATION_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      PATRONI_SUPERUSER_USERNAME: postgres
+      PATRONI_SUPERUSER_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      PATRONI_RESTAPI_CONNECT_ADDRESS: postgres1:8008
+      PATRONI_RESTAPI_LISTEN: 0.0.0.0:8008
+      PATRONI_POSTGRESQL_PGPASS: /tmp/pgpass
+      PATRONI_LOG_LEVEL: INFO
+    volumes:
+      - postgres1_data:/home/postgres/pgdata
+      - ./init:/docker-entrypoint-initdb.d
+    privileged: true
+    depends_on:
+      etcd:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    
+  postgres2:
+    build:
+      context: ./patroni
+      dockerfile: Dockerfile
+    container_name: postgres2
+    hostname: postgres2
+    ports:
+      - "5433:5432"
+      - "8009:8008"
+    environment:
+      PATRONI_NAME: postgres2
+      PATRONI_SCOPE: postgres-cluster
+      PATRONI_ETCD3_HOSTS: "etcd:2379"
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: postgres2:5432
+      PATRONI_POSTGRESQL_DATA_DIR: /home/postgres/pgdata
+      PATRONI_REPLICATION_USERNAME: replicator
+      PATRONI_REPLICATION_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      PATRONI_SUPERUSER_USERNAME: postgres
+      PATRONI_SUPERUSER_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      PATRONI_RESTAPI_CONNECT_ADDRESS: postgres2:8008
+      PATRONI_RESTAPI_LISTEN: 0.0.0.0:8008
+      PATRONI_POSTGRESQL_PGPASS: /tmp/pgpass
+      PATRONI_LOG_LEVEL: INFO
+    volumes:
+      - postgres2_data:/home/postgres/pgdata
+      - ./init:/docker-entrypoint-initdb.d
+    privileged: true
+    depends_on:
+      etcd:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U postgres || exit 1" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+    restart: unless-stopped
+
+  haproxy:
+    image: haproxy:2.8-alpine
+    container_name: haproxy
+    ports:
+      - "15432:5432"
+      - "15433:5433"
+      - "18404:8404"
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      postgres1:
+        condition: service_healthy
+      postgres2:
+        condition: service_healthy
+    restart: unless-stopped
+    command: haproxy -f /usr/local/etc/haproxy/haproxy.cfg
+
+  db-init:
+    image: postgres:15-alpine
+    container_name: db-init
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-password}
+    depends_on:
+      postgres1:
+        condition: service_healthy
+      postgres2:
+        condition: service_healthy
+      haproxy:
+        condition: service_started
+    entrypoint: [ "/bin/sh", "-c" ]
+    command: >
+      "
+        echo 'Waiting for cluster to be ready...';
+        sleep 20;
+      
+        # Определяем лидера через Patroni REST API
+        apk add --no-cache curl;
+      
+        for i in 1 2; do
+          echo \"Checking postgres$$i...\";
+          RESPONSE=$$(curl -s http://postgres$$i:8008);
+          echo \"Response: $$RESPONSE\";
+          if echo \"$$RESPONSE\" | grep -q '\"role\": \"master\"'; then
+            LEADER=postgres$$i;
+            echo \"Found leader: $$LEADER\";
+            break;
+          fi;
+        done;
+      
+        if [ -z \"$$LEADER\" ]; then
+          echo 'Could not determine leader, will try both nodes';
+        else
+          echo \"Leader is $$LEADER\";
+        fi;
+      
+        echo 'Database initialization complete';
+      "
+    restart: "no"
+
+  db-create:
+    image: postgres:15-alpine
+    container_name: db-create
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-password}
+    volumes:
+      - ./init:/init
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    entrypoint: [ "/bin/sh", "-c" ]
+    command: >
+      "
+        echo 'Creating database...';
+        apk add --no-cache curl;
+      
+        # Определяем лидера через проверку роли в JSON ответе
+        for node in postgres1 postgres2; do
+          echo \"Checking $$node for master role...\";
+          RESPONSE=$$(curl -s http://$$node:8008);
+          if echo \"$$RESPONSE\" | grep -q '\"role\": \"master\"'; then
+            PRIMARY=$$node;
+            echo \"Primary node is $$PRIMARY\";
+            break;
+          fi;
+        done;
+      
+        if [ -z \"$$PRIMARY\" ]; then
+          echo 'Could not determine primary node, trying HAProxy...';
+          PRIMARY=haproxy;
+        fi;
+      
+        # Создаем базу данных на primary
+        psql -h $$PRIMARY -U postgres -f ./init/01-init.sql || 
+        echo 'Database might already exist';
+      
+        psql -h $$PRIMARY -U postgres -c '\\l' | grep pg_design && 
+        echo 'Database created successfully!' || 
+        echo 'Failed to create database';
+      "
+    restart: "no"
+
+  flyway:
+    image: flyway/flyway:latest
+    container_name: pg_flyway
+    depends_on:
+      haproxy:
+        condition: service_started
+      db-create:
+        condition: service_completed_successfully
+    volumes:
+      - ./flyway/sql:/flyway/sql
+      - ./flyway/conf:/flyway/conf
+    environment:
+      FLYWAY_BASELINE_ON_MIGRATE: "true"
+      FLYWAY_CONNECT_RETRIES: 10
+      FLYWAY_TARGET: ${MIGRATION_VERSION:-latest}
+    entrypoint: [ "/bin/sh", "-c" ]
+    command: >
+      "
+        echo 'Installing dependencies...';
+
+        echo 'Determining primary node...';
+        for i in 1 2 3 4 5; do
+          for node in postgres1 postgres2; do
+            echo \"Checking $$node...\";
+            RESPONSE=$$(curl -s http://$$node:8008 2>/dev/null);
+            echo \"Response from $$node: $$RESPONSE\";
+            if echo \"$$RESPONSE\" | grep -q '\"role\": \"master\"'; then
+              PRIMARY=$$node;
+              echo \"Primary node is $$PRIMARY\";
+              break 2;
+            fi;
+          done;
+          echo \"Retry $$i: Could not determine primary, waiting...\";
+          sleep 5;
+        done;
+
+        if [ -z \"$$PRIMARY\" ]; then
+          echo 'ERROR: Could not determine primary node after retries';
+          echo 'Trying to use HAProxy as fallback...';
+          PRIMARY=haproxy;
+        fi;
+
+        export FLYWAY_URL=\"jdbc:postgresql://$$PRIMARY:5432/${POSTGRES_DB:-pg_design}\";
+        echo \"Connecting to $$FLYWAY_URL\";
+
+        flyway -locations=filesystem:/flyway/sql migrate;
+      "
+
+
+  create_analysts:
+    image: postgres:latest
+    container_name: pg_design_analyst_creator
+    depends_on:
+      flyway:
+        condition: service_completed_successfully
+    volumes:
+      - ./init/02-create_analysts.sql:/scripts/02-create_analysts.sql
+      - ./init/03-create_analysts.sh:/scripts/03-create_analysts.sh
+    env_file:
+    - .env
+    entrypoint: >
+      bash -c "
+        psql $$DATABASE_URL -f /scripts/02-create_analysts.sql &&
+        bash /scripts/03-create_analysts.sh
+      "
+    restart: "no"
+
+
+  seed:
+    build:
+      context: .
+      dockerfile: ./seed/Dockerfile
+    depends_on:
+      flyway:
+        condition: service_completed_successfully
+    env_file:
+    - .env
+    command: sh -c "if [ \"$APP_ENV\" = \"dev\" ]; then python seed/main.py; else echo 'Skipping seeding (APP_ENV not dev)'; fi"
+    restart: "no"
+    
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+
+  postgres-exporter:
+    image: wrouesnel/postgres_exporter
+    container_name: postgres-exporter
+    env_file:
+      - .env
+    ports:
+      - "9187:9187"
+    depends_on:
+      haproxy:
+        condition: service_started
+      db-create:
+        condition: service_completed_successfully
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./monitoring/grafana:/var/lib/grafana
+      - ./monitoring/provisioning:/etc/grafana/provisioning
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_DEFAULT_THEME: dark
+    depends_on:
+      prometheus:
+        condition: service_started
+      postgres-exporter:
+        condition: service_started
+
+  simulator:
+    build:
+      context: ./simulator
+    container_name: db-simulator
+    env_file:
+    - .env
+    depends_on:
+      haproxy:
+        condition: service_started
+      seed:
+        condition: service_completed_successfully
+    
+    
+  backup:
+    build:
+      context: ./backup
+      dockerfile: Dockerfile
+    container_name: pg_backup_service
+    restart: always
+    depends_on:
+      haproxy:
+        condition: service_started
+      flyway:
+        condition: service_completed_successfully
+    volumes:
+      - ./backups:/backups
+      - backup_logs:/var/log
+    environment:
+      BACKUP_INTERVAL_CRON: ${BACKUP_INTERVAL_CRON:-0 2 * * *}
+      BACKUP_RETENTION_COUNT: ${BACKUP_RETENTION_COUNT:-7}
+
+
+volumes:
+  prometheus_data:
+  backup_logs:
+  postgres1_data:
+  postgres2_data:
+  etcd_data:
